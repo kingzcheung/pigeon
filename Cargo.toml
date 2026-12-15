@@ -1,0 +1,19 @@
+[package]
+name = "pigeon"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# GPUI 0.3.0 是 pre-1.0，精确锁版本；升级单独开改动（AGENTS 规则）
+gpui = "=0.3.0"
+# 平台后端：font-kit 保证 macOS 文字渲染；runtime_shaders 绕开仅 CLT 环境没有 xcrun metal
+gpui_platform = { version = "=0.3.0", features = [
+    "font-kit",
+    "runtime_shaders",
+] }
+mtp-rs = "0.43"
+bytes = "1"
+futures-lite = "2"
+rfd = "0.18.0"
+thiserror = "2"
+anyhow = "1"
