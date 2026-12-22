@@ -7,7 +7,7 @@ use gpui::{Entity, div, prelude::*, px};
 
 use crate::format::human_bytes;
 use crate::mtp::transfer::TransferState;
-use crate::state::{AppState, TransferKind};
+use crate::state::{AppState, RetrySpec, TransferKind};
 use crate::theme::Theme;
 use crate::ui::RootView;
 use crate::ui::components::ClickCb;
@@ -96,10 +96,11 @@ fn item_row(
     } else {
         String::new()
     };
-    let kind_label = if t.kind == TransferKind::Upload {
-        "上传"
-    } else {
-        "下载"
+    // 目录上传靠重试规格区分（TransferItem 本身不存 is_dir）。
+    let kind_label = match t.kind {
+        TransferKind::Upload if matches!(t.retry, Some(RetrySpec::UploadDir { .. })) => "上传·目录",
+        TransferKind::Upload => "上传",
+        TransferKind::Download => "下载",
     };
     let bar_state = if st == TransferState::Failed {
         ProgressBarState::Failed

@@ -19,7 +19,7 @@ macOS 上的鸿蒙（HarmonyOS / OpenHarmony）设备桌面客户端。Rust + GP
 
 ## 安装
 
-1. 下载 `Pigeon-0.1.0.dmg`，拖入「应用程序」
+1. 下载 `Pigeon-0.1.1.dmg`，拖入「应用程序」
 2. 首次打开：右键 →「打开」（ad-hoc 签名，未公证）
 3. 需要本机已有 hdc（DevEco Studio 或 Command Line Tools 自带）；也可在设置页指定 hdc 路径
 
@@ -38,6 +38,11 @@ cargo test       # 单测（纯逻辑全覆盖）
 sh scripts/check.sh   # fmt + clippy + 色值/文案守卫
 sh scripts/release.sh # release + bundle + ad-hoc 签名 + DMG
 ```
+
+发布走 CI：打 `v*` tag（如 `v0.1.1`，需与 Cargo.toml 版本一致）或在 GitHub 上发布 Release，
+`.github/workflows/release.yml` 在 macOS arm64 runner 上跑同一条 `release.sh` 链，
+把 `Pigeon-<版本>.dmg` 附到对应 Release（没有就创建）。产物为 ad-hoc 签名未公证，
+干净机器首启需右键「打开」放行（见上方安装说明）。
 
 ## 许可与署名
 

@@ -329,6 +329,48 @@ impl RootView {
         self.pump_transfers(cx);
     }
 
+    /// 目录上传（拖文件夹进文件页）：设备侧建同名文件夹、镜像树、逐文件流式；
+    /// 一个队列项（进度按总字节累计），避免面板被逐文件条目炸满。
+    pub(crate) fn start_upload_dir(&mut self, src: std::path::PathBuf, cx: &mut Context<Self>) {
+        if !src.is_dir() {
+            return;
+        }
+        if self.state.mtp.is_none() {
+            return;
+        }
+        let parent = self.state.nav.crumbs.last().and_then(|c| c.handle);
+        let dir_name = self
+            .state
+            .nav
+            .crumbs
+            .last()
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "内部存储".to_string());
+        let shared = crate::mtp::transfer::TransferShared::new(0);
+        let id = self.state.transfers.last().map(|t| t.id + 1).unwrap_or(1);
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "upload".to_string());
+        self.state.transfers.push(crate::state::TransferItem {
+            id,
+            kind: crate::state::TransferKind::Upload,
+            name,
+            dest: format!("上传到：{dir_name}"),
+            shared: shared.clone(),
+            speed: 0.0,
+            last_done: 0,
+            started: None,
+            ended: None,
+            retry: Some(crate::state::RetrySpec::UploadDir {
+                src: src.clone(),
+                parent,
+            }),
+        });
+        cx.notify();
+        self.pump_transfers(cx);
+    }
+
     /// M3-6：下载到目标目录；首次弹系统选夹对话框并记住（配置持久化）。
     pub(crate) fn start_download(
         &mut self,
@@ -419,6 +461,9 @@ impl RootView {
                     let alive = this
                         .update(cx, |v, cx| {
                             let mut any = false;
+                            // 当前浏览目录在循环前读：循环里再读 v.state.nav 会撞 &mut 借用。
+                            let cur_dir = v.state.nav.crumbs.last().and_then(|c| c.handle);
+                            let mut refresh_dir = false;
                             for item in &mut v.state.transfers {
                                 let done = item.shared.done.load(Ordering::Relaxed);
                                 item.speed = done.saturating_sub(item.last_done) as f64 / 0.2;
@@ -427,6 +472,15 @@ impl RootView {
                                 if fin {
                                     if item.ended.is_none() {
                                         item.ended = Some(std::time::Instant::now());
+                                        // 落在当前浏览目录的上传刚终态 → 重载列表，
+                                        // 不靠手动刷新才看得到新文件/新目录。
+                                        if let Some(spec) = &item.retry
+                                            && crate::state::upload_hits_current(
+                                                item.kind, spec, cur_dir,
+                                            )
+                                        {
+                                            refresh_dir = true;
+                                        }
                                     }
                                 } else {
                                     any = true;
@@ -448,6 +502,9 @@ impl RootView {
                                         }
                                     }
                                 }
+                            }
+                            if refresh_dir {
+                                v.load_dir(cx);
                             }
                             if any {
                                 cx.notify();
@@ -498,6 +555,15 @@ impl RootView {
                 }
                 (TransferKind::Upload, Some(RetrySpec::Upload { src, parent })) => {
                     TransferJob::Upload {
+                        device: device.clone(),
+                        storage_id,
+                        parent,
+                        src,
+                        shared: item.shared.clone(),
+                    }
+                }
+                (TransferKind::Upload, Some(RetrySpec::UploadDir { src, parent })) => {
+                    TransferJob::UploadDir {
                         device: device.clone(),
                         storage_id,
                         parent,
@@ -1402,6 +1468,14 @@ enum TransferJob {
         src: std::path::PathBuf,
         shared: std::sync::Arc<crate::mtp::transfer::TransferShared>,
     },
+    /// 目录上传：引擎递归镜像整棵树（见 `run_upload_dir`）。
+    UploadDir {
+        device: mtp_rs::mtp::MtpDevice,
+        storage_id: u64,
+        parent: Option<mtp_rs::ObjectHandle>,
+        src: std::path::PathBuf,
+        shared: std::sync::Arc<crate::mtp::transfer::TransferShared>,
+    },
 }
 
 impl TransferJob {
@@ -1425,6 +1499,17 @@ impl TransferJob {
             } => {
                 let _ =
                     crate::mtp::transfer::run_upload(device, storage_id, parent, src, shared).await;
+            }
+            TransferJob::UploadDir {
+                device,
+                storage_id,
+                parent,
+                src,
+                shared,
+            } => {
+                let _ =
+                    crate::mtp::transfer::run_upload_dir(device, storage_id, parent, src, shared)
+                        .await;
             }
         }
     }

@@ -28,7 +28,7 @@ STAGE="$DIST/stage"
 mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
-hdiutil create -volname "斑鸠助手" -srcfolder "$STAGE" -ov -format UDZO "$DIST/Pigeon-0.1.0.dmg"
+hdiutil create -volname "斑鸠助手" -srcfolder "$STAGE" -ov -format UDZO "$DIST/Pigeon-0.1.1.dmg"
 
 ls -la "$DIST" | tail -4
-echo "release ok: $DIST/Pigeon-0.1.0.dmg"
+echo "release ok: $DIST/Pigeon-0.1.1.dmg"

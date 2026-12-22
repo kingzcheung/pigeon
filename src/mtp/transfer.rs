@@ -264,7 +264,37 @@ pub async fn run_upload(
     );
     shared.total.store(size, Ordering::Relaxed);
 
-    // 流式分块：unfold 每次读 ≤256KB，整文件从不进内存（峰值 <300MB 的结构性保证）。
+    match stream_upload(storage, parent, name, size, file, &shared, 0).await {
+        Ok(handle) => {
+            *shared.state.lock().expect("共享锁不应中毒") = TransferState::Done;
+            Ok(handle)
+        }
+        Err(e) => {
+            let cancelled = shared.cancel.load(Ordering::Relaxed);
+            *shared.state.lock().expect("共享锁不应中毒") = if cancelled {
+                TransferState::Cancelled
+            } else {
+                TransferState::Failed
+            };
+            *shared.detail.lock().expect("共享锁不应中毒") =
+                Some(upload_failure_detail(e, cancelled));
+            Err(())
+        }
+    }
+}
+
+/// 流式上传核心：unfold 每次读 ≤256KB，整文件从不进内存（峰值 <300MB 的结构性保证）；
+/// 取消经 progress 回调 Break；失败时拿到半成品 handle 就删。
+/// `done_base` 是整个目录已传字节数（目录上传累计进度用）；终态由调用方写。
+async fn stream_upload(
+    storage: &mtp_rs::Storage,
+    parent: Option<ObjectHandle>,
+    name: String,
+    size: u64,
+    file: std::fs::File,
+    shared: &Arc<TransferShared>,
+    done_base: u64,
+) -> Result<ObjectHandle, mtp_rs::UploadError> {
     let stream = futures_lite::stream::unfold(file, |mut f| async move {
         let mut buf = vec![0u8; UPLOAD_CHUNK];
         match f.read(&mut buf) {
@@ -281,13 +311,12 @@ pub async fn run_upload(
     let res = storage
         .upload_with_progress(
             parent,
-            NewObjectInfo::file(name.clone(), size),
+            NewObjectInfo::file(name, size),
             Box::pin(stream),
             move |p| {
-                if let Some(t) = p.total_bytes.filter(|t| *t > 0) {
-                    cb_shared.total.store(t, Ordering::Relaxed);
-                }
-                cb_shared.done.store(p.bytes_transferred, Ordering::Relaxed);
+                cb_shared
+                    .done
+                    .store(done_base + p.bytes_transferred, Ordering::Relaxed);
                 if cb_shared.cancel.load(Ordering::Relaxed) {
                     ControlFlow::Break(())
                 } else {
@@ -296,39 +325,288 @@ pub async fn run_upload(
             },
         )
         .await;
-
     match res {
-        Ok(handle) => {
-            *shared.state.lock().expect("共享锁不应中毒") = TransferState::Done;
-            Ok(handle)
-        }
+        Ok(handle) => Ok(handle),
         Err(e) => {
             // 失败清理：设备可能残留半成品对象，拿到 handle 就删。
             if let Some(partial) = e.partial {
                 let _ = storage.delete(partial).await;
             }
-            if shared.cancel.load(Ordering::Relaxed) {
-                *shared.state.lock().expect("共享锁不应中毒") = TransferState::Cancelled;
-                *shared.detail.lock().expect("共享锁不应中毒") =
-                    Some("已取消：设备半成品对象已删除。".into());
-            } else if matches!(e.source, mtp_rs::Error::StaleHandle) {
-                // 实测 Mate 80：媒体视图目录拒收 SendObject（InvalidParentObject → StaleHandle）。
-                fail(
-                    &shared,
-                    "发生了什么：设备不接受往当前目录上传。为什么：手机 MTP 媒体视图是只读映射（句柄被拒）。现在做什么：手机通知栏把 USB 模式切到「传输文件」后再试。".to_string(),
-                );
-            } else {
-                fail(
-                    &shared,
-                    format!(
-                        "发生了什么：上传失败。为什么：{}。现在做什么：检查设备连接后重试。",
-                        MtpError::from_mtp(e.source)
-                    ),
-                );
-            }
-            Err(())
+            Err(e)
         }
     }
+}
+
+/// 单文件/目录上传共用的失败与取消文案（实测 Mate 80：媒体视图拒收 SendObject）。
+fn upload_failure_detail(e: mtp_rs::UploadError, cancelled: bool) -> String {
+    if cancelled {
+        "已取消：设备半成品对象已删除。".into()
+    } else if matches!(e.source, mtp_rs::Error::StaleHandle) {
+        "发生了什么：设备不接受往当前目录上传。为什么：手机 MTP 媒体视图是只读映射（句柄被拒）。现在做什么：手机通知栏把 USB 模式切到「传输文件」后再试。".into()
+    } else {
+        format!(
+            "发生了什么：上传失败。为什么：{}。现在做什么：检查设备连接后重试。",
+            MtpError::from_mtp(e.source)
+        )
+    }
+}
+
+/// 目录树遍历的一个节点（纯逻辑，引擎与单测共用）。
+pub struct WalkEntry {
+    /// 相对遍历根的路径分量（不含根本身；文件含文件名）。
+    pub parts: Vec<String>,
+    pub is_dir: bool,
+    /// 文件大小（字节）；目录为 0。
+    pub size: u64,
+}
+
+/// 遍历作业：Expand＝目录（出栈时产出自身再读子项）；File＝文件（出栈时产出）。
+/// 存在的意义：LIFO 栈下保证「目录先于其子项」的前序输出。
+enum Job {
+    Expand { parts: Vec<String>, dir: PathBuf },
+    File { parts: Vec<String>, size: u64 },
+}
+
+/// 遍历本地目录树：目录优先 + 名称不区分大小写排序（与文件页排序口径一致）。
+/// 符号链接整体跳过（防环 + 防悬空）；读不了的目录跳过；返回条目与文件总字节。
+pub fn walk_local(root: &Path) -> (Vec<WalkEntry>, u64) {
+    let mut out = Vec::new();
+    let mut total = 0u64;
+    let mut stack: Vec<Job> = vec![Job::Expand {
+        parts: Vec::new(),
+        dir: root.to_path_buf(),
+    }];
+    while let Some(job) = stack.pop() {
+        let (parts, dir) = match job {
+            Job::File { parts, size } => {
+                total += size;
+                out.push(WalkEntry {
+                    parts,
+                    is_dir: false,
+                    size,
+                });
+                continue;
+            }
+            Job::Expand { parts, dir } => (parts, dir),
+        };
+        // 目录出栈时产出（遍历根本身 parts 为空不产出），保证自身先于子项。
+        if !parts.is_empty() {
+            out.push(WalkEntry {
+                parts: parts.clone(),
+                is_dir: true,
+                size: 0,
+            });
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<(PathBuf, String, bool)> = Vec::new();
+        for e in rd.flatten() {
+            // file_type 不跟随符号链接：symlink 整体跳过（防环 + 防悬空）。
+            let Ok(ft) = e.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            children.push((
+                e.path(),
+                e.file_name().to_string_lossy().into_owned(),
+                ft.is_dir(),
+            ));
+        }
+        // 目录优先 + 名称不区分大小写；栈是 LIFO，倒序压入保序。
+        children.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+        });
+        let mut jobs: Vec<Job> = Vec::new();
+        for (path, name, is_dir) in children {
+            let mut p = parts.clone();
+            p.push(name);
+            if is_dir {
+                jobs.push(Job::Expand {
+                    parts: p,
+                    dir: path,
+                });
+            } else {
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                jobs.push(Job::File { parts: p, size });
+            }
+        }
+        stack.extend(jobs.into_iter().rev());
+    }
+    (out, total)
+}
+
+/// 设备侧建同名文件夹（冲突加序号）；优先用 create_folder 返回的句柄，
+/// 部分设备不回句柄报 0，退化为重列目录按名匹配。
+async fn ensure_dir(
+    storage: &mtp_rs::Storage,
+    parent: Option<ObjectHandle>,
+    name: &str,
+) -> Result<ObjectHandle, mtp_rs::Error> {
+    let listing = storage.list_objects(parent).await?;
+    let existing: Vec<String> = listing.iter().map(|o| o.filename.clone()).collect();
+    let target = device_name(&existing, name);
+    let handle = storage.create_folder(parent, &target).await?;
+    if handle.0 != 0 {
+        return Ok(handle);
+    }
+    let listing = storage.list_objects(parent).await?;
+    listing
+        .iter()
+        .find(|o| o.is_folder() && o.filename == target)
+        .map(|o| o.handle)
+        .ok_or(mtp_rs::Error::NotFound)
+}
+
+/// 建文件夹失败的三句式（与文件上传同源的 Mate 80 媒体视图拒收 quirk）。
+fn dir_create_failure_detail(e: mtp_rs::Error) -> String {
+    if matches!(e, mtp_rs::Error::StaleHandle) {
+        "发生了什么：设备不接受建文件夹。为什么：手机 MTP 媒体视图是只读映射。现在做什么：手机通知栏把 USB 模式切到「传输文件」后再试。".to_string()
+    } else {
+        format!(
+            "发生了什么：设备建文件夹失败。为什么：{}。现在做什么：检查设备连接后重试。",
+            MtpError::from_mtp(e)
+        )
+    }
+}
+
+/// 目录上传：设备侧建同名文件夹、镜像本地树、逐文件流式上传。
+/// 整个目录一个传输作业（面板不炸成逐文件条目）；进度按总字节累计；
+/// 取消在文件间检查；传输中的文件由 stream_upload 删半成品；已建目录保留。
+pub async fn run_upload_dir(
+    device: MtpDevice,
+    storage_id: u64,
+    parent: Option<ObjectHandle>,
+    src: PathBuf,
+    shared: Arc<TransferShared>,
+) -> Result<(), ()> {
+    shared.mark_running();
+    let set = |st: TransferState| {
+        *shared.state.lock().expect("共享锁不应中毒") = st;
+    };
+    let note = |d: String| {
+        *shared.detail.lock().expect("共享锁不应中毒") = Some(d);
+    };
+
+    let (entries, total) = walk_local(&src);
+    shared.total.store(total, Ordering::Relaxed);
+
+    let storages = match device.storages().await {
+        Ok(s) => s,
+        Err(e) => {
+            set(TransferState::Failed);
+            note(MtpError::from_mtp(e).to_string());
+            return Err(());
+        }
+    };
+    let Some(storage) = storages.iter().find(|s| s.info().id.0 == storage_id) else {
+        set(TransferState::Failed);
+        note(
+            "发生了什么：目标存储不存在。为什么：设备存储列表变了。现在做什么：回概览重连设备。"
+                .into(),
+        );
+        return Err(());
+    };
+
+    let root_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("upload")
+        .to_string();
+    let root_handle = match ensure_dir(storage, parent, &root_name).await {
+        Ok(h) => h,
+        Err(e) => {
+            set(TransferState::Failed);
+            note(dir_create_failure_detail(e));
+            return Err(());
+        }
+    };
+
+    // 设备侧目录表：相对路径分量 → 句柄（空分量即根文件夹）；
+    // 名字表供 device_name 冲突判定（每目录列一次，上传过程增量追加）。
+    let mut handles: Vec<(Vec<String>, ObjectHandle)> = vec![(Vec::new(), root_handle)];
+    let mut names: Vec<(ObjectHandle, Vec<String>)> = vec![(root_handle, vec![root_name])];
+    let mut done_base: u64 = 0;
+
+    for entry in &entries {
+        if shared.cancel.load(Ordering::Relaxed) {
+            set(TransferState::Cancelled);
+            note("已取消：已传文件与已建目录保留，剩余部分未传。".into());
+            return Err(());
+        }
+        // 目录优先的遍历序保证父目录先建，查表必命中。
+        let parent_rel = &entry.parts[..entry.parts.len() - 1];
+        let ph = match handles.iter().find(|(p, _)| p == parent_rel) {
+            Some((_, h)) => *h,
+            None => continue, // 理论不可达；防御跳过不炸。
+        };
+        let name = entry.parts.last().cloned().unwrap_or_default();
+        if entry.is_dir {
+            match ensure_dir(storage, Some(ph), &name).await {
+                Ok(h) => {
+                    handles.push((entry.parts.clone(), h));
+                    names.push((h, vec![name]));
+                }
+                Err(e) => {
+                    set(TransferState::Failed);
+                    note(dir_create_failure_detail(e));
+                    return Err(());
+                }
+            }
+        } else {
+            let existing: &[String] = names
+                .iter()
+                .find(|(h, _)| *h == ph)
+                .map(|(_, n)| n.as_slice())
+                .unwrap_or(&[]);
+            let target = device_name(existing, &name);
+            // 分量拼本地路径（Vec<String> 没有 AsRef<Path>）。
+            let local = entry.parts.iter().fold(src.clone(), |acc, p| acc.join(p));
+            let file = match std::fs::File::open(&local) {
+                Ok(f) => f,
+                Err(e) => {
+                    set(TransferState::Failed);
+                    note(format!(
+                        "发生了什么：打不开源文件 {local:?}。为什么：{e}。现在做什么：检查权限后重试。"
+                    ));
+                    return Err(());
+                }
+            };
+            match stream_upload(
+                storage,
+                Some(ph),
+                target.clone(),
+                entry.size,
+                file,
+                &shared,
+                done_base,
+            )
+            .await
+            {
+                Ok(_) => {
+                    done_base += entry.size;
+                    if let Some((_, n)) = names.iter_mut().find(|(h, _)| *h == ph) {
+                        n.push(target);
+                    }
+                }
+                Err(e) => {
+                    let cancelled = shared.cancel.load(Ordering::Relaxed);
+                    set(if cancelled {
+                        TransferState::Cancelled
+                    } else {
+                        TransferState::Failed
+                    });
+                    note(upload_failure_detail(e, cancelled));
+                    return Err(());
+                }
+            }
+        }
+    }
+    set(TransferState::Done);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -537,5 +815,156 @@ mod tests {
             "取消后设备不应残留半成品"
         );
         std::fs::remove_file(&src).ok();
+    }
+
+    /// 目录遍历纯逻辑（AGENTS）：目录优先 + 不区分大小写、parts 相对分量、symlink 跳过、总字节正确。
+    #[test]
+    fn walk_local_mirrors_tree_deterministically() {
+        let dir = std::env::temp_dir().join("pigeon-walk-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("b/sub")).unwrap();
+        std::fs::create_dir_all(dir.join("A")).unwrap();
+        std::fs::write(dir.join("root.txt"), b"12345").unwrap();
+        std::fs::write(dir.join("b/sub/deep.bin"), vec![0u8; 7]).unwrap();
+        std::fs::write(dir.join("A/alpha.txt"), b"ab").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("root.txt"), dir.join("link.txt")).unwrap();
+
+        let (entries, total) = walk_local(&dir);
+        let shape: Vec<(Vec<String>, bool, u64)> = entries
+            .iter()
+            .map(|e| (e.parts.clone(), e.is_dir, e.size))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (vec!["A".to_string()], true, 0),
+                (vec!["A".to_string(), "alpha.txt".into()], false, 2),
+                (vec!["b".to_string()], true, 0),
+                (vec!["b".to_string(), "sub".into()], true, 0),
+                (
+                    vec!["b".to_string(), "sub".into(), "deep.bin".into()],
+                    false,
+                    7
+                ),
+                (vec!["root.txt".to_string()], false, 5),
+            ]
+        );
+        assert_eq!(total, 14);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 空目录：无条目、总字节 0（拖空文件夹也要能建出目录并直接完成）。
+    #[test]
+    fn walk_local_empty_dir() {
+        let dir = std::env::temp_dir().join("pigeon-walk-empty");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (entries, total) = walk_local(&dir);
+        assert!(entries.is_empty());
+        assert_eq!(total, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 真机探针清理：目录内先删文件、再倒序删空子目录。
+    fn cleanup_tree(storage: &mtp_rs::Storage, root: ObjectHandle) {
+        let Ok(children) = futures_lite::future::block_on(storage.list_objects(Some(root))) else {
+            return;
+        };
+        for o in children.iter().filter(|o| !o.is_folder()) {
+            let _ = futures_lite::future::block_on(storage.delete(o.handle));
+        }
+        for o in children.iter().filter(|o| o.is_folder()) {
+            cleanup_tree(storage, o.handle);
+            let _ = futures_lite::future::block_on(storage.delete(o.handle));
+        }
+    }
+
+    /// 真机目录上传探针：小树（2 文件 + 1 子目录）镜像进真实文件夹后复核 + 递归清理；
+    /// 媒体视图拒收时终态明确且无半成品文件。手动：`cargo test -- --ignored`。
+    #[test]
+    #[ignore = "真机：需手机在线且无其他 MTP 客户端"]
+    fn upload_dir_roundtrip_then_cleanup() {
+        let session = crate::mtp::session::MtpSession::open().expect("手机应在线");
+        let device = session.device_clone();
+        let storages = futures_lite::future::block_on(device.storages()).expect("枚举存储");
+        let storage = storages.first().expect("至少一个存储");
+        let storage_id = storage.info().id.0;
+
+        // 本地小树：根 2 文件 + sub/ 1 文件。
+        let src = std::env::temp_dir().join("pigeon-upload-dir-test");
+        let _ = std::fs::remove_dir_all(&src);
+        std::fs::create_dir_all(src.join("sub")).expect("建树");
+        std::fs::write(src.join("a.bin"), vec![1u8; 300 * 1024]).expect("写 a");
+        std::fs::write(src.join("sub/b.bin"), vec![2u8; 64 * 1024]).expect("写 b");
+
+        let root = futures_lite::future::block_on(storage.list_objects(None)).expect("列根目录");
+        let folder = root
+            .iter()
+            .find(|o| o.is_folder())
+            .expect("根目录应有文件夹");
+        let shared = TransferShared::new(0);
+        let res = futures_lite::future::block_on(run_upload_dir(
+            device.clone(),
+            storage_id,
+            Some(folder.handle),
+            src.clone(),
+            shared.clone(),
+        ));
+        let listing = futures_lite::future::block_on(storage.list_objects(Some(folder.handle)))
+            .expect("列目标文件夹");
+        let new_dir = listing
+            .iter()
+            .find(|o| o.is_folder() && o.filename == "pigeon-upload-dir-test");
+        match res {
+            Ok(()) => {
+                assert_eq!(
+                    *shared.state.lock().expect("锁不应中毒"),
+                    TransferState::Done
+                );
+                assert_eq!(shared.done.load(Ordering::Relaxed), 300 * 1024 + 64 * 1024);
+                let new_dir = new_dir.expect("应有新文件夹");
+                let inner =
+                    futures_lite::future::block_on(storage.list_objects(Some(new_dir.handle)))
+                        .expect("列新文件夹");
+                assert!(
+                    inner
+                        .iter()
+                        .any(|o| !o.is_folder() && o.filename == "a.bin")
+                );
+                let sub = inner
+                    .iter()
+                    .find(|o| o.is_folder() && o.filename == "sub")
+                    .expect("应有 sub 子目录");
+                let inner2 = futures_lite::future::block_on(storage.list_objects(Some(sub.handle)))
+                    .expect("列 sub");
+                assert!(
+                    inner2
+                        .iter()
+                        .any(|o| !o.is_folder() && o.filename == "b.bin")
+                );
+                cleanup_tree(storage, new_dir.handle);
+            }
+            Err(()) => {
+                eprintln!(
+                    "[quirk] 媒体视图拒收目录上传: {:?}",
+                    shared.detail.lock().unwrap()
+                );
+                // 拒收/中断有明确结果：最多残留空文件夹树，不应有半成品文件。
+                if let Some(new_dir) = new_dir {
+                    cleanup_tree(storage, new_dir.handle);
+                    let listing2 =
+                        futures_lite::future::block_on(storage.list_objects(Some(folder.handle)))
+                            .expect("复查");
+                    assert!(
+                        !listing2
+                            .iter()
+                            .any(|o| o.filename == "pigeon-upload-dir-test"),
+                        "清理后应无残留目录树"
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(&src).ok();
     }
 }

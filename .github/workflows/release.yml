@@ -1,0 +1,63 @@
+name: Release
+
+# 打 v* tag 或发布 Release 时自动构建 macOS 包并附上 DMG。
+# 构建链复用 scripts/release.sh（build → bundle → ad-hoc 签名 → DMG），
+# 与本机 M5 验证的发布链同一条，不另写一份。
+on:
+  push:
+    tags: ["v*"]
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+# 同一 tag 的 tag push 与 release published 可能先后触发：串行不互杀。
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  macos:
+    name: macOS (arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # tag 与 Cargo.toml 版本必须一致，防手滑打出 v0.1.2 里装 0.1.1 的包。
+      - name: Tag matches Cargo version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          ver=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "$tag" != "$ver" ]; then
+            echo "tag v$tag 与 Cargo.toml 版本 $ver 不一致" >&2
+            exit 1
+          fi
+
+      - name: Build release bundle + DMG
+        run: sh scripts/release.sh
+
+      - name: Collect artifacts
+        run: |
+          ls -la /tmp/pigeon-dist/*.dmg
+          echo "dmg=$(ls /tmp/pigeon-dist/*.dmg)" >> "$GITHUB_OUTPUT"
+
+      # 工作流产物兜底：Release 附件之外也能从 Actions 页下载。
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pigeon-macos-arm64
+          path: /tmp/pigeon-dist/*.dmg
+          if-no-files-found: error
+
+      # release 事件与 tag push 的 ref 都指向 tag，ref_name 通用。
+      # action 幂等：Release 不存在就建，存在就补附件。
+      - name: Attach DMG to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: /tmp/pigeon-dist/*.dmg
+          fail_on_unmatched_files: true

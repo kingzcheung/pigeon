@@ -166,6 +166,11 @@ pub enum RetrySpec {
         src: std::path::PathBuf,
         parent: Option<mtp_rs::ObjectHandle>,
     },
+    /// 目录上传（拖文件夹）：引擎递归镜像整棵树；源/父目录与单文件同构。
+    UploadDir {
+        src: std::path::PathBuf,
+        parent: Option<mtp_rs::ObjectHandle>,
+    },
 }
 
 /// 传输队列里的一项（M3-6）：进度/终态都读 `shared` 原子值，不另存镜像。
@@ -184,6 +189,25 @@ pub struct TransferItem {
     /// 概览平均速度用：开始/结束时刻（poller 在 UI 线程写，不碰引擎）。
     pub started: Option<std::time::Instant>,
     pub ended: Option<std::time::Instant>,
+}
+
+/// 纯逻辑：上传终态后是否需要重载当前浏览目录？
+/// （上传目标句柄 == 当前浏览目录句柄；根目录两边都是 None。
+/// 取消/失败也算——可能已有部分文件落盘，列表同样要重拉。）
+pub fn upload_hits_current(
+    kind: TransferKind,
+    retry: &RetrySpec,
+    current: Option<mtp_rs::ObjectHandle>,
+) -> bool {
+    if kind != TransferKind::Upload {
+        return false;
+    }
+    match retry {
+        RetrySpec::Upload { parent, .. } | RetrySpec::UploadDir { parent, .. } => {
+            *parent == current
+        }
+        RetrySpec::Download { .. } => false,
+    }
 }
 
 /// 纯逻辑：会话平均速度 B/s；总时长非正返回 None（单测覆盖）。
@@ -425,6 +449,42 @@ impl ConnState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 上传终态刷新判定：目标==当前目录才刷；异目录/下载不刷；根目录 None==None 也算。
+    #[test]
+    fn upload_hit_detection_for_dir_refresh() {
+        let cur = Some(mtp_rs::ObjectHandle(42));
+        let src = std::path::PathBuf::from("/tmp/x");
+        let up = RetrySpec::Upload {
+            src: src.clone(),
+            parent: cur,
+        };
+        let updir = RetrySpec::UploadDir { src, parent: cur };
+        let dl = RetrySpec::Download {
+            entry: crate::mtp::list::Entry {
+                handle: mtp_rs::ObjectHandle(1),
+                name: "a".into(),
+                is_dir: false,
+                size: 0,
+                modified: None,
+            },
+        };
+        assert!(upload_hits_current(TransferKind::Upload, &up, cur));
+        assert!(upload_hits_current(TransferKind::Upload, &updir, cur));
+        assert!(!upload_hits_current(
+            TransferKind::Upload,
+            &updir,
+            Some(mtp_rs::ObjectHandle(43))
+        ));
+        assert!(!upload_hits_current(TransferKind::Download, &dl, cur));
+        // 根目录：两边 None 命中；目标非 None 当前 None 不命中。
+        let up_root = RetrySpec::UploadDir {
+            src: std::path::PathBuf::from("/tmp/x"),
+            parent: None,
+        };
+        assert!(upload_hits_current(TransferKind::Upload, &up_root, None));
+        assert!(!upload_hits_current(TransferKind::Upload, &up, None));
+    }
 
     /// 纯逻辑必须有单测（AGENTS）：存读往返。
     #[test]

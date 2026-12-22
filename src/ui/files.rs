@@ -50,14 +50,16 @@ pub fn page(
         .flex_col()
         .gap_2()
         .flex_grow(1.0)
-        // M3-7 拖拽上传：Finder 拖文件进来直接入队当前目录。
+        // M3-7 拖拽上传 + 目录镜像：文件直接入队；目录在设备侧建同名文件夹并镜像树。
         .on_drop::<gpui::ExternalPaths>({
             let this_drop = this.clone();
             move |paths: &gpui::ExternalPaths, _window, cx| {
                 for p in paths.paths() {
+                    let p = p.clone();
                     if p.is_file() {
-                        let p = p.clone();
                         this_drop.update(cx, |view, cx| view.start_upload(p, cx));
+                    } else if p.is_dir() {
+                        this_drop.update(cx, |view, cx| view.start_upload_dir(p, cx));
                     }
                 }
             }

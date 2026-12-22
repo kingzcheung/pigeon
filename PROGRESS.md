@@ -65,6 +65,25 @@
 - **M5-3 ad-hoc 签名（本机验收通过）**：`codesign --force --sign -` + `--verify` 通过、DR 满足；签名后 release bundle 启动正常。另一台 Mac 放行验收留人工清单。
 - **M5-4 DMG（本机验收通过）**：`scripts/release.sh` 一条链（build → bundle → 签名 → DMG，staging 含 Applications 软链）；DMG 6.1 MiB，`hdiutil verify` VALID，挂载/卸载实测干净。出口条件「干净 Mac 安装后识别设备并完成一次传输」留人工。
 - **M5-5 文档（完成）**：README（能力/不做什么/安装/已知限制/开发/署名）、CHANGELOG 0.1.0、LICENSE（MIT + Lucide ISC + gpui examples Apache-2.0 署名）。
+- **目录拖拽上传 + 上传完成自动刷新（用户反馈驱动；引擎真机验收通过，GUI 拖拽用户实测通）**：
+  文件页 `on_drop` 分流文件/目录：目录走 `start_upload_dir` 入队为**一个传输作业**（面板不炸成逐文件条目）。
+  `mtp/transfer.rs` 新增 `walk_local`（纯逻辑：目录优先 + 不区分大小写、symlink 整体跳过、总字节）
+  + `ensure_dir`（create_folder 冲突加序号；句柄报 0 退化为重列按名匹配）+ `run_upload_dir`
+  （设备侧建同名文件夹、镜像树、逐文件流式上传、总字节累计进度、取消在文件间检查、已建目录保留）；
+  `run_upload` 的流式核心抽成 `stream_upload`（`done_base` 累计参数单文件/目录共用，失败半成品清理同迁）；
+  `RetrySpec::UploadDir` + `TransferJob::UploadDir` 重试可跑；队列面板标签「上传·目录」。
+  真机探针 `upload_dir_roundtrip_then_cleanup`（ignored）通过：建树 + sub 镜像 + 2 文件 + 字节校验 + 递归清理全对
+  （媒体视图直接收下，无拒收）；用户 GUI 实测拖目录入队成功。坑两条：LIFO 栈下目录要在**出栈时**产出才是前序（发现时产出会乱序，单测抓出）；探针被运行中的 app 挡独占，退 app 再跑。
+- **上传完成自动刷新当前目录（用户反馈：传完列表不刷）**：poller 检测上传终态且目标句柄 == 当前浏览目录 → `load_dir` 重载（当前目录在循环前读，避免循环内 `&mut transfers` 撞借用；取消/失败也刷——可能已有部分文件落盘）；`state::upload_hits_current` 纯函数 + 单测（edition 2024 let-chain，clippy collapsible_if 踩过）。
+  门禁 43 passed / 8 ignored / clippy 0 / check.sh 全绿；release bundle 重打换上 `/Applications/Pigeon.app`。**留人工**：拖完目录后列表自动刷出观察（含单文件上传后刷新）。
+- **版本号 0.1.1 + GitHub Actions 发布 CI（用户要求）**：版本五处同步（Cargo.toml / Info.plist /
+  release.sh DMG 名 / README / CHANGELOG；设置页「关于」走 `env!("CARGO_PKG_VERSION")` 自动跟）。
+  新增 `.github/workflows/release.yml`：`push` `v*` tag 或 Release `published` 触发，macos-latest（arm64）
+  跑同一条 `scripts/release.sh` 链（不另写构建逻辑），`softprops/action-gh-release` 附 DMG 到对应 Release
+  （幂等，无 Release 则建）+ upload-artifact 兑底；防呆：tag 版本 != Cargo.toml 版本直接失败；
+  concurrency 按 ref 串行（tag push 与 release published 可能先后触发）。README 开发段补发布说明。
+  产物为 arm64 ad-hoc 签名（D-015 口径）；未来可矩阵 arm64/x86_64 或 universal，未做。
+  0.1.1 bundle 已重打换上 `/Applications` 并真机重启确认。
 - **验收工具坑（记录防再踩）**：`.app` 经 LaunchServices 启动时窗口 owner 名是 **CFBundleDisplayName「斑鸠助手」**，直跑二进制时才是进程名 `pigeon`。`/tmp/winid.swift` 曾按 `owner == "pigeon"` 匹配，导致 bundle 实例被误判「无窗口」，排查浪费一轮；已改为双名匹配。排障时先 `CGWindowListCopyWindowInfo` 全量 dump owner，别信单一名字匹配。
 - **概览页布局重构（两轮用户反馈驱动，终版合并设计）**：第一轮弃手机壳改纯仪表盘 → 用户反馈「手机样式就是为了显示好看」→ 终版合并：**左栏手机壳视觉锚点**（beautified：细边框 + `shadow_lg` 投影 + 大圆角 + 灵动岛/home 条；idle 态屏内相机图标 + 两行引导，截图满屏不变）+ **右栏现代仪表盘**（身份 header：型号/系统/内核/脱敏序列号 + 连接胶囊 + 截图按钮 → 存储/本次传输双 tile（空卡删除，均速并入小字）→ 最近传输历史卡（最新在前 5 行，空态居中引导，有完成项给「清空完成」）→ 紧凑按钮行日志/重启）。`TransferShared::current_state()` 只读访问器。**坑记录**：brand svg 走 gpui svg 渲染器（usvg）不出图且错误静默（无 logger 时 `log::warn` 丢弃），idle 态改用 lucide 相机图标；brand svg 仅用于 icns。（灵动岛/home 条贴左 bug 已修：beautified 重写漏了屏幕容器 `items_center`，真机复验居中）。
 - **应用列表中文名映射（用户拍板：应用内维护表）**：真机实测 `bm dump -n` 只给资源引用（`$string:app_name`/`$media:layered_image`），资源库 shell 拒读 → 中文名/真图标无法从设备解析。新增 `src/appnames.rs`：24 条「真机确认存在 + 名称有把握」的 bundle→中文映射（宁缺毋滥，键唯一/格式单测）；应用页双行（中文主名 + bundle 副名），未映射回落 bundle 名；搜索框文案改「中文名 / bundle 名」且匹配中文名。真机验证：支付宝/浏览器/计算器/日历双行渲染正确。**留人工**：搜索框合成按键输入不可达（既有清单同类），中文搜索匹配待人工验。
@@ -74,6 +93,7 @@
   3. **编辑键 action 声明了却没绑键**：`actions!` 只声明 `Backspace/Delete/Left/Right/Home/End`，main 里只绑了 enter/escape → 按下退格无 action 派发，文本删不掉（用户二轮报告「输入的无法删除」）。main `bind_keys` 补六个编辑键绑定，无输入框聚焦时 action 空转、无副作用。
   验证：on_click/replace_text 探针真机确认聚焦与文本注入链路通；合成键盘路径在本机不稳定（CGEvent session/pid 直投多数不通，且 Rime 会拦截合成键：`a` 组字成「工」、return 被候选确认吃掉），**过滤/退格端到端留人工清单**：真实键盘验应用页与日志页搜索、退格、中文匹配。
 - **M5-1 应用元信息（Dock 图标真机验收通过）**：斑鸠图标（用户定稿 svg）→ qlmanage 渲 10 尺寸 iconset → `iconutil` 出 `assets/brand/Pigeon.icns`；`assets/brand/Info.plist`（bundle id `com.kingzcheung.pigeon`、显示名斑鸠助手、v0.1.0、LSMinimumSystemVersion 13.0、developer-tools 类目）；`scripts/bundle.sh` 组装 `.app`（MacOS/pigeon + Resources/icns + Info.plist）。真机复验：`open Pigeon.app` 启动、菜单栏名「Pigeon」、Dock 显示斑鸠剪影图标（奶油底 squircle）。
+- **改代码后必须重打 bundle 才是用户跑的那个（本轮踩过）**：`cargo check/test` 只进 target 缓存；用户实测拖目录无反应，根因是 `/Applications/Pigeon.app` 还是 M5 旧二进制。改动要真机 GUI 验收时跑 `scripts/release.sh` 并 `cp -R` 到 `/Applications` 再重启。
 - **M4-5 设置页（真机渲染验收通过；rfd 选路径 GUI 操作留人工）**：四卡布局——连接（hdc 路径覆盖：`paths::set_hdc_override` 进程级 OnceLock 槽，`find_hdc()` 最优先读它，六处后台 spawn 调用点不改签名即即时生效；更改…/恢复自动探测）、传输（下载目录显式入口，复用 M3-6 记住逻辑）、外观（跟随系统/浅色/深色三 pills）、关于（版本 + 定位 + Lucide ISC / gpui examples Apache-2.0 署名）。配置格式加 `hdc_path` 键（手写单键解析扩展 + save 写出）。真机复验：四卡等宽渲染、pills 状态正确。留人工：更改… 弹 rfd 选 hdc/选目录、覆盖后 hdc 探测生效观察。
 - **M4 里程碑完成**：四个工具页（应用/日志/截图并入概览/设置）全部真实数据，出口条件「无示例数据」达成；留人工清单见各节。
 - **M4-1 截图全链路（真机出图验收通过）**：`hdc/screenshot.rs`（snapshot_display → file recv → 远端 rm 清理 → 读字节；端到端耗时上屏；锁屏/未授权/无设备三句式 `failure_message`）；`ui/screenshot.rs`（抓取/保存…/复制三按钮；保存走 rfd 任务里跑——update_entity 模态会 abort 的教训；复制走 gpui 图片剪贴板条目）；`ShotView` 状态（loading/bytes/image/error/elapsed/saved）；真机走查：截图页路由通、无设备文案与按钮禁用正确；**手机在线后抓取成功出图**（锁屏状态也能抓到锁屏画面，故锁屏不报错属设备行为）；留人工：保存…/复制、耗时读数核对。**概览化重构完成并真机复验**：截图并入概览——快捷操作卡（右栏顶部）点击直接抓取、结果显示在手机壳屏幕内 + 壳下结果行（耗时 + 「图为抓取时刻的实时画面」语义明示 + 保存/复制）；独立截图页撤销；手机壳按反馈放大到 292×620（挖孔摄像头/侧键/home 指示条）。真机复验：点击抓取 0.7s 出图、壳内显图、快捷卡三枚在右栏顶部；「截图与手机当前画面对不上」确认为手机状态在点击后变化（点击时锁屏、查看时已解锁），非管线问题。
