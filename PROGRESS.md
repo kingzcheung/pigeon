@@ -84,6 +84,11 @@
   concurrency 按 ref 串行（tag push 与 release published 可能先后触发）。README 开发段补发布说明。
   产物为 arm64 ad-hoc 签名（D-015 口径）；未来可矩阵 arm64/x86_64 或 universal，未做。
   0.1.1 bundle 已重打换上 `/Applications` 并真机重启确认。
+- **README 改版（用户反馈：CI 不写进 README，写明项目是什么 + 给截图）**：删开发段的 CI 段落
+  （CI 说明留在 workflow 注释与本文件）；开头加四张真机窗口级截图（`assets/screenshots/`，
+  概览/文件 × 深浅两主题，概览手机壳内为真机实拍）。截图工具链：`screencapture -l <winid> -o`；
+  坑两条：应用主题若被设置页钉死（settings.toml `theme`）则切系统外观无效，要改配置重启；
+  截图按钮与文件行同坐标，先确认当前页再点。
 - **验收工具坑（记录防再踩）**：`.app` 经 LaunchServices 启动时窗口 owner 名是 **CFBundleDisplayName「斑鸠助手」**，直跑二进制时才是进程名 `pigeon`。`/tmp/winid.swift` 曾按 `owner == "pigeon"` 匹配，导致 bundle 实例被误判「无窗口」，排查浪费一轮；已改为双名匹配。排障时先 `CGWindowListCopyWindowInfo` 全量 dump owner，别信单一名字匹配。
 - **概览页布局重构（两轮用户反馈驱动，终版合并设计）**：第一轮弃手机壳改纯仪表盘 → 用户反馈「手机样式就是为了显示好看」→ 终版合并：**左栏手机壳视觉锚点**（beautified：细边框 + `shadow_lg` 投影 + 大圆角 + 灵动岛/home 条；idle 态屏内相机图标 + 两行引导，截图满屏不变）+ **右栏现代仪表盘**（身份 header：型号/系统/内核/脱敏序列号 + 连接胶囊 + 截图按钮 → 存储/本次传输双 tile（空卡删除，均速并入小字）→ 最近传输历史卡（最新在前 5 行，空态居中引导，有完成项给「清空完成」）→ 紧凑按钮行日志/重启）。`TransferShared::current_state()` 只读访问器。**坑记录**：brand svg 走 gpui svg 渲染器（usvg）不出图且错误静默（无 logger 时 `log::warn` 丢弃），idle 态改用 lucide 相机图标；brand svg 仅用于 icns。（灵动岛/home 条贴左 bug 已修：beautified 重写漏了屏幕容器 `items_center`，真机复验居中）。
 - **应用列表中文名映射（用户拍板：应用内维护表）**：真机实测 `bm dump -n` 只给资源引用（`$string:app_name`/`$media:layered_image`），资源库 shell 拒读 → 中文名/真图标无法从设备解析。新增 `src/appnames.rs`：24 条「真机确认存在 + 名称有把握」的 bundle→中文映射（宁缺毋滥，键唯一/格式单测）；应用页双行（中文主名 + bundle 副名），未映射回落 bundle 名；搜索框文案改「中文名 / bundle 名」且匹配中文名。真机验证：支付宝/浏览器/计算器/日历双行渲染正确。**留人工**：搜索框合成按键输入不可达（既有清单同类），中文搜索匹配待人工验。

@@ -2,6 +2,14 @@
 
 macOS 上的鸿蒙（HarmonyOS / OpenHarmony）设备桌面客户端。Rust + GPUI 构建，定位「文件传输 + 开发者小工具」。
 
+![概览（浅色）](assets/screenshots/overview-light.png)
+
+![文件（浅色）](assets/screenshots/files-light.png)
+
+![概览（深色）](assets/screenshots/overview-dark.png)
+
+![文件（深色）](assets/screenshots/files-dark.png)
+
 ## 能做什么
 
 - **设备概览**：型号 / 系统 / API / 序列号（脱敏后 4 位）/ 存储用量；连接态四态胶囊（未连接 / 受限模式 / 已连接 / 设备被占用）
@@ -38,11 +46,6 @@ cargo test       # 单测（纯逻辑全覆盖）
 sh scripts/check.sh   # fmt + clippy + 色值/文案守卫
 sh scripts/release.sh # release + bundle + ad-hoc 签名 + DMG
 ```
-
-发布走 CI：打 `v*` tag（如 `v0.1.1`，需与 Cargo.toml 版本一致）或在 GitHub 上发布 Release，
-`.github/workflows/release.yml` 在 macOS arm64 runner 上跑同一条 `release.sh` 链，
-把 `Pigeon-<版本>.dmg` 附到对应 Release（没有就创建）。产物为 ad-hoc 签名未公证，
-干净机器首启需右键「打开」放行（见上方安装说明）。
 
 ## 许可与署名
 
